@@ -1,92 +1,372 @@
-#!/usr/bin/env bash
+#!/bin/bash
 
 set -u
 set -o pipefail
 
+VERIFY_OS="${SETUP_VERIFY_OS:-auto}"
+VERIFY_HOME="${SETUP_VERIFY_HOME:-${HOME:-}}"
+VERIFY_PLATFORM=""
 ORIGINAL_PATH="${PATH:-}"
-HOME_DIR="${HOME:-}"
-VERIFY_PATH="$HOME_DIR/.local/bin:$HOME_DIR/bin:$ORIGINAL_PATH"
+VERIFY_PATH="$ORIGINAL_PATH"
 
 PASS_COUNT=0
 FAIL_COUNT=0
-PATH_PERSISTENCE_OK=0
-UV_PATH=""
-UV_TOOL_BIN_DIRECTORY=""
-PYTHON_PATH=""
 
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-    COLOR_GREEN=$'\033[32m'
-    COLOR_RED=$'\033[31m'
-    COLOR_CYAN=$'\033[36m'
-    COLOR_RESET=$'\033[0m'
-else
-    COLOR_GREEN=""
-    COLOR_RED=""
-    COLOR_CYAN=""
-    COLOR_RESET=""
-fi
+UV_PATH=""
+PYTHON_PATH=""
+UV_TOOL_BIN_DIR=""
+UV_TOOL_LIST_OUTPUT=""
+UV_TOOL_LIST_OK=0
 
 usage() {
     cat <<'EOF'
-Usage: ./verify-installclaw-setup.sh
+用法: verify-installclaw-setup.sh [选项]
 
-Verify the local changes made by setup.sh on Linux or macOS.
-Remote configuration and remote setup scripts are not checked.
+以只读方式验证 setup.sh 的本地安装结果；不检查远程配置脚本或远程 SETUP 脚本。
 
-Environment:
-  NO_COLOR=1  Disable colored output.
+选项:
+  --home PATH              指定待验证的用户目录，默认使用 $HOME。
+  --os auto|macos|linux    指定期望平台，默认自动检测。
+  --help                   显示帮助。
+
+环境变量:
+  SETUP_VERIFY_HOME        等同于 --home。
+  SETUP_VERIFY_OS          等同于 --os。
+
+退出状态:
+  0  全部必需检查通过。
+  1  至少一项必需检查失败。
+  2  命令行参数无效或平台不受支持。
 EOF
 }
 
-write_section() {
-    printf '\n%s== %s ==%s\n' "$COLOR_CYAN" "$1" "$COLOR_RESET"
+section() {
+    printf '\n== %s ==\n' "$1"
 }
 
-add_result() {
-    local name="$1"
-    local passed="$2"
-    local detail="$3"
+report_pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf '[PASS] %s: %s\n' "$1" "$2"
+}
 
-    if [ "$passed" -eq 1 ]; then
-        PASS_COUNT=$((PASS_COUNT + 1))
-        printf '%s✅ PASS%s %s: %s\n' "$COLOR_GREEN" "$COLOR_RESET" "$name" "$detail"
-    else
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-        printf '%s❌ FAIL%s %s: %s\n' "$COLOR_RED" "$COLOR_RESET" "$name" "$detail"
-    fi
+report_fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf '[FAIL] %s: %s\n' "$1" "$2"
+}
+
+trim_whitespace() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
 }
 
 first_line() {
-    printf '%s\n' "$1" | sed -n '1p'
+    local value="$1"
+    value="${value%%$'\n'*}"
+    printf '%s' "$value"
 }
 
-find_command() {
-    local command_name="$1"
-    PATH="$VERIFY_PATH" type -P "$command_name" 2>/dev/null || true
+text_contains() {
+    case "$1" in
+        *"$2"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
-find_python() {
-    local candidate_name=""
-    local candidate_path=""
+shell_block_is_valid() {
+    printf '%s\n' "$1" | /bin/bash -n >/dev/null 2>&1
+}
 
-    for candidate_name in python3 python; do
-        candidate_path="$(find_command "$candidate_name")"
-        [ -n "$candidate_path" ] || continue
+path_list_contains() {
+    case ":$1:" in
+        *":$2:"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-        if "$candidate_path" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
-            printf '%s\n' "$candidate_path"
+prepend_path_if_present() {
+    local directory="$1"
+
+    [ -d "$directory" ] || return 0
+    path_list_contains "$VERIFY_PATH" "$directory" && return 0
+
+    if [ -n "$VERIFY_PATH" ]; then
+        VERIFY_PATH="$directory:$VERIFY_PATH"
+    else
+        VERIFY_PATH="$directory"
+    fi
+}
+
+build_verify_path() {
+    VERIFY_PATH="$ORIGINAL_PATH"
+
+    # Match setup.sh's ensure_runtime_path order.
+    prepend_path_if_present "$VERIFY_HOME/.local/bin"
+    prepend_path_if_present "$VERIFY_HOME/bin"
+
+    export PATH="$VERIFY_PATH"
+}
+
+normalize_directory() {
+    local directory="$1"
+
+    if [ -d "$directory" ]; then
+        (
+            cd -P -- "$directory" 2>/dev/null && pwd -P
+        ) && return 0
+    fi
+
+    while [ "$directory" != "/" ] && [ "${directory%/}" != "$directory" ]; do
+        directory="${directory%/}"
+    done
+    printf '%s\n' "$directory"
+}
+
+command_belongs_to_directory() {
+    local command_path="$1"
+    local expected_directory="$2"
+    local expected_normalized=""
+    local command_directory=""
+    local link_target=""
+
+    [ -n "$command_path" ] && [ -n "$expected_directory" ] || return 1
+
+    expected_normalized="$(normalize_directory "$expected_directory")"
+    command_directory="$(normalize_directory "$(dirname -- "$command_path")")"
+    if [ "$command_directory" = "$expected_normalized" ]; then
+        return 0
+    fi
+
+    # setup.sh may bridge a uv tool into the first writable PATH directory.
+    if [ -L "$command_path" ]; then
+        link_target="$(readlink "$command_path" 2>/dev/null || true)"
+        [ -n "$link_target" ] || return 1
+        case "$link_target" in
+            /*) ;;
+            *) link_target="$(dirname -- "$command_path")/$link_target" ;;
+        esac
+
+        command_directory="$(normalize_directory "$(dirname -- "$link_target")")"
+        if [ "$command_directory" = "$expected_normalized" ]; then
             return 0
         fi
-    done
+    fi
 
     return 1
 }
 
-python_package_state() {
+parse_arguments() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --os)
+                if [ "$#" -lt 2 ]; then
+                    printf '参数 --os 需要指定 auto、macos 或 linux。\n' >&2
+                    exit 2
+                fi
+                VERIFY_OS="$2"
+                shift
+                ;;
+            --home)
+                if [ "$#" -lt 2 ]; then
+                    printf '参数 --home 需要指定用户目录路径。\n' >&2
+                    exit 2
+                fi
+                VERIFY_HOME="$2"
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                printf '未知参数: %s\n' "$1" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+        shift
+    done
+}
+
+resolve_platform() {
+    case "$VERIFY_OS" in
+        auto)
+            case "$(uname -s)" in
+                Darwin) VERIFY_PLATFORM=macos ;;
+                Linux) VERIFY_PLATFORM=linux ;;
+                *)
+                    printf '不支持的操作系统: %s\n' "$(uname -s)" >&2
+                    return 2
+                    ;;
+            esac
+            ;;
+        Darwin|darwin|macos)
+            VERIFY_PLATFORM=macos
+            ;;
+        Linux|linux)
+            VERIFY_PLATFORM=linux
+            ;;
+        *)
+            printf '不支持的 --os 值: %s\n' "$VERIFY_OS" >&2
+            return 2
+            ;;
+    esac
+}
+
+check_home() {
+    section "用户目录"
+
+    if [ -d "$VERIFY_HOME" ]; then
+        report_pass "用户目录" "$VERIFY_HOME"
+    else
+        report_fail "用户目录" "目录不存在: $VERIFY_HOME"
+    fi
+}
+
+check_shell_path_file() {
+    local rc_file="$1"
+    local start_count=0
+    local end_count=0
+    local block=""
+
+    if [ ! -f "$rc_file" ] || [ ! -r "$rc_file" ]; then
+        report_fail "Shell PATH 持久化" "配置文件不存在或不可读: $rc_file"
+        return
+    fi
+
+    start_count="$(grep -Fc -- '# >>> default PATH >>>' "$rc_file" 2>/dev/null || true)"
+    end_count="$(grep -Fc -- '# <<< default PATH <<<' "$rc_file" 2>/dev/null || true)"
+    start_count="${start_count:-0}"
+    end_count="${end_count:-0}"
+
+    if [ "$start_count" -ne 1 ] || [ "$end_count" -ne 1 ]; then
+        report_fail "Shell PATH 持久化" \
+            "PATH 配置块标记数量异常（开始=${start_count}，结束=${end_count}）: $rc_file"
+        return
+    fi
+
+    block="$(awk '
+        /^# >>> default PATH >>>$/ { inside = 1; next }
+        /^# <<< default PATH <<<$/ { inside = 0; next }
+        inside { print }
+    ' "$rc_file" 2>/dev/null || true)"
+
+    if shell_block_is_valid "$block" &&
+        text_contains "$block" 'if [ -d "$HOME/.local/bin" ]; then' &&
+        text_contains "$block" '*":$HOME/.local/bin:"*)' &&
+        text_contains "$block" 'export PATH="$HOME/.local/bin:$PATH"' &&
+        text_contains "$block" 'if [ -d "$HOME/bin" ]; then' &&
+        text_contains "$block" '*":$HOME/bin:"*)' &&
+        text_contains "$block" 'export PATH="$HOME/bin:$PATH"'; then
+        report_pass "Shell PATH 持久化" "$rc_file"
+    else
+        report_fail "Shell PATH 持久化" "PATH 配置块无效或缺少 .local/bin / bin 配置: $rc_file"
+    fi
+}
+
+check_shell_path_persistence() {
+    local shell_name=""
+    local rc_files=()
+    local rc_file=""
+
+    section "Shell PATH 持久化"
+
+    if [ -n "${SHELL:-}" ]; then
+        shell_name="$(basename "$SHELL" 2>/dev/null || true)"
+    fi
+
+    case "$shell_name" in
+        bash)
+            rc_files=("$VERIFY_HOME/.bashrc" "$VERIFY_HOME/.profile")
+            ;;
+        zsh)
+            rc_files=("$VERIFY_HOME/.zshrc" "$VERIFY_HOME/.zprofile")
+            ;;
+        *)
+            rc_files=("$VERIFY_HOME/.profile")
+            ;;
+    esac
+
+    for rc_file in "${rc_files[@]}"; do
+        check_shell_path_file "$rc_file"
+    done
+}
+
+check_uv() {
+    local version_output=""
+    local version_status=0
+
+    section "uv"
+
+    UV_PATH="$(command -v uv 2>/dev/null || true)"
+    if [ -z "$UV_PATH" ] || [ ! -x "$UV_PATH" ]; then
+        UV_PATH=""
+        report_fail "uv 命令" "在重建的 PATH 中未找到可用的 uv。"
+        return
+    fi
+
+    version_output="$(HOME="$VERIFY_HOME" "$UV_PATH" --version 2>&1)"
+    version_status=$?
+    if [ "$version_status" -eq 0 ] && [ -n "$version_output" ]; then
+        report_pass "uv 命令" "$(first_line "$version_output") ($UV_PATH)"
+    else
+        report_fail "uv 命令" "uv 位于 ${UV_PATH}，但 --version 失败: $(first_line "$version_output")"
+    fi
+}
+
+check_python() {
+    local candidate_name=""
+    local candidate_path=""
+    local version_output=""
+    local pip_output=""
+    local pip_status=0
+
+    section "Python"
+
+    for candidate_name in python3 python; do
+        candidate_path="$(command -v "$candidate_name" 2>/dev/null || true)"
+        [ -n "$candidate_path" ] && [ -x "$candidate_path" ] || continue
+
+        if HOME="$VERIFY_HOME" "$candidate_path" -c \
+            'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
+            >/dev/null 2>&1; then
+            PYTHON_PATH="$candidate_path"
+            break
+        fi
+    done
+
+    if [ -z "$PYTHON_PATH" ]; then
+        report_fail "Python >= 3.10" "未在 setup.sh 重建的 PATH 中找到 Python 3.10 或更高版本。"
+        return
+    fi
+
+    version_output="$(HOME="$VERIFY_HOME" "$PYTHON_PATH" -c \
+        'import sys; print("{}.{}.{}".format(*sys.version_info[:3]))' 2>/dev/null || true)"
+    report_pass "Python >= 3.10" "${version_output:-未知版本} ($PYTHON_PATH)"
+
+    pip_output="$(HOME="$VERIFY_HOME" "$PYTHON_PATH" -m pip --version 2>&1)"
+    pip_status=$?
+    if [ "$pip_status" -eq 0 ] && [ -n "$pip_output" ]; then
+        report_pass "Python pip" "$(first_line "$pip_output")"
+    else
+        report_fail "Python pip" "$PYTHON_PATH 未提供可用的 pip: $(first_line "$pip_output")"
+    fi
+}
+
+check_python_package() {
     local package_name="$1"
     local minimum_version="$2"
+    local package_output=""
+    local package_status=0
 
-    "$PYTHON_PATH" - "$package_name" "$minimum_version" <<'PY'
+    if [ -z "$PYTHON_PATH" ]; then
+        report_fail "Python 包 $package_name" "Python 不可用。"
+        return
+    fi
+
+    package_output="$(
+        HOME="$VERIFY_HOME" "$PYTHON_PATH" - "$package_name" "$minimum_version" 2>/dev/null <<'PY'
 import re
 import sys
 from importlib import metadata
@@ -94,16 +374,16 @@ from importlib import metadata
 name, min_v = sys.argv[1], sys.argv[2]
 
 
-def parse_fallback(value):
+def parse_fallback(v):
     parts = []
-    for part in re.split(r"[.\-+_]", value):
-        number = ""
-        for character in part:
-            if character.isdigit():
-                number += character
+    for part in re.split(r"[.\-+_]", v):
+        num = ""
+        for ch in part:
+            if ch.isdigit():
+                num += ch
             else:
                 break
-        parts.append(int(number or 0))
+        parts.append(int(num or 0))
     return parts
 
 
@@ -115,326 +395,240 @@ except Exception:
     sys.exit(3)
 
 try:
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version, InvalidVersion
 except Exception:
     Version = None
     InvalidVersion = Exception
 
 if Version is not None:
     try:
+        if Version(current) >= Version(min_v):
+            print(current)
+            sys.exit(0)
         print(current)
-        sys.exit(0 if Version(current) >= Version(min_v) else 1)
+        sys.exit(1)
     except InvalidVersion:
         pass
 
-current_parts = parse_fallback(current)
-minimum_parts = parse_fallback(min_v)
-part_count = max(len(current_parts), len(minimum_parts))
-current_parts.extend([0] * (part_count - len(current_parts)))
-minimum_parts.extend([0] * (part_count - len(minimum_parts)))
+a = parse_fallback(current)
+b = parse_fallback(min_v)
+n = max(len(a), len(b))
+a.extend([0] * (n - len(a)))
+b.extend([0] * (n - len(b)))
+
+if a >= b:
+    print(current)
+    sys.exit(0)
 
 print(current)
-sys.exit(0 if current_parts >= minimum_parts else 1)
+sys.exit(1)
 PY
-}
+    )"
+    package_status=$?
 
-tool_is_registered() {
-    local tool_list="$1"
-    local expected_name="$2"
-    local line=""
-    local candidate=""
-
-    while IFS= read -r line; do
-        line="${line#"${line%%[![:space:]]*}"}"
-        [ -n "$line" ] || continue
-
-        if [[ "$line" =~ ^-[[:space:]]+([^[:space:]]+) ]]; then
-            candidate="${BASH_REMATCH[1]}"
-        elif [[ "$line" == /* || "$line" == \\* ]]; then
-            continue
-        else
-            candidate="${line%%[[:space:]]*}"
-        fi
-
-        candidate="${candidate##*/}"
-        candidate="${candidate%.exe}"
-        if [ "$candidate" = "$expected_name" ]; then
-            return 0
-        fi
-    done <<< "$tool_list"
-
-    return 1
-}
-
-directories_match() {
-    local first_directory="$1"
-    local second_directory="$2"
-    local first_resolved=""
-    local second_resolved=""
-
-    first_resolved="$(cd "$first_directory" 2>/dev/null && pwd -P)" || return 1
-    second_resolved="$(cd "$second_directory" 2>/dev/null && pwd -P)" || return 1
-    [ "$first_resolved" = "$second_resolved" ]
-}
-
-directory_is_persisted() {
-    local directory="$1"
-
-    if [ "$directory" = "$HOME_DIR/.local/bin" ] || [ "$directory" = "$HOME_DIR/bin" ]; then
-        [ "$PATH_PERSISTENCE_OK" -eq 1 ]
-        return
-    fi
-
-    case ":$ORIGINAL_PATH:" in
-        *":$directory:"*) return 0 ;;
+    case "$package_status" in
+        0)
+            report_pass "Python 包 $package_name" "$package_output >= $minimum_version"
+            ;;
+        1)
+            report_fail "Python 包 $package_name" "${package_output:-未知版本} < $minimum_version"
+            ;;
+        2)
+            report_fail "Python 包 $package_name" "未安装在 ${PYTHON_PATH}。"
+            ;;
+        3)
+            report_fail "Python 包 $package_name" "无法读取已安装包的元数据。"
+            ;;
+        *)
+            report_fail "Python 包 $package_name" "版本检查异常退出（exit=${package_status}）。"
+            ;;
     esac
-    return 1
 }
 
-check_shell_path_file() {
-    local rc_file="$1"
-    local display_path="$rc_file"
+check_python_packages() {
+    section "Python 包"
 
-    case "$rc_file" in
-        "$HOME_DIR"/*) display_path="~${rc_file#"$HOME_DIR"}" ;;
-    esac
-
-    if [ ! -f "$rc_file" ]; then
-        add_result "PATH persistence $display_path" 0 "Shell startup file does not exist."
-        return 1
-    fi
-
-    if ! grep -Fq '# >>> default PATH >>>' "$rc_file" 2>/dev/null ||
-        ! grep -Fq '# <<< default PATH <<<' "$rc_file" 2>/dev/null ||
-        ! grep -Fq "\$HOME/.local/bin" "$rc_file" 2>/dev/null ||
-        ! grep -Fq "\$HOME/bin" "$rc_file" 2>/dev/null; then
-        add_result "PATH persistence $display_path" 0 "The default PATH block is missing or incomplete."
-        return 1
-    fi
-
-    add_result "PATH persistence $display_path" 1 "Default PATH block is present."
-    return 0
+    check_python_package requests 2.31.0
+    check_python_package cryptography 42.0.0
+    check_python_package urllib3 2.0.0
 }
 
-check_python_package() {
-    local package_name="$1"
-    local minimum_version="$2"
+run_uv_tool_list() {
     local output=""
     local status=0
+    local fallback_output=""
+    local fallback_status=0
 
-    if [ -z "$PYTHON_PATH" ]; then
-        add_result "Python package $package_name" 0 "Python is unavailable."
+    output="$(HOME="$VERIFY_HOME" UV_OFFLINE=1 "$UV_PATH" tool list --show-paths 2>&1)"
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        UV_TOOL_LIST_OUTPUT="$output"
+        return 0
+    fi
+
+    # Older uv releases may not support --show-paths.
+    fallback_output="$(HOME="$VERIFY_HOME" UV_OFFLINE=1 "$UV_PATH" tool list 2>&1)"
+    fallback_status=$?
+    if [ "$fallback_status" -eq 0 ]; then
+        UV_TOOL_LIST_OUTPUT="$fallback_output"
+        return 0
+    fi
+
+    if [ -n "$fallback_output" ]; then
+        UV_TOOL_LIST_OUTPUT="$fallback_output"
+    else
+        UV_TOOL_LIST_OUTPUT="$output"
+    fi
+    return "$fallback_status"
+}
+
+uv_tool_registered() {
+    local tool_name="$1"
+    local tool_list_output="$2"
+    local line=""
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+
+        case "$line" in
+            "- $tool_name"|"- $tool_name "*|"$tool_name"|"$tool_name "*)
+                return 0
+                ;;
+        esac
+    done <<< "$tool_list_output"
+
+    return 1
+}
+
+check_uv_tool_bin() {
+    local bin_output=""
+    local bin_status=0
+
+    bin_output="$(HOME="$VERIFY_HOME" UV_OFFLINE=1 "$UV_PATH" tool dir --bin 2>&1)"
+    bin_status=$?
+    if [ "$bin_status" -ne 0 ]; then
+        report_fail "uv tool 可执行目录" "uv tool dir --bin 失败: $(first_line "$bin_output")"
         return
     fi
 
-    output="$(python_package_state "$package_name" "$minimum_version" 2>/dev/null)"
-    status=$?
-    if [ "$status" -eq 0 ]; then
-        add_result "Python package $package_name" 1 "$output >= $minimum_version"
-    elif [ "$status" -eq 1 ]; then
-        add_result "Python package $package_name" 0 "$output is installed, but setup requires >= $minimum_version."
-    elif [ "$status" -eq 2 ]; then
-        add_result "Python package $package_name" 0 "Not installed in $PYTHON_PATH."
+    UV_TOOL_BIN_DIR="$(trim_whitespace "$(first_line "$bin_output")")"
+    if [ -n "$UV_TOOL_BIN_DIR" ] && [ -d "$UV_TOOL_BIN_DIR" ]; then
+        report_pass "uv tool 可执行目录" "$UV_TOOL_BIN_DIR"
     else
-        add_result "Python package $package_name" 0 "Package metadata could not be read from $PYTHON_PATH."
+        report_fail "uv tool 可执行目录" "目录不存在: ${UV_TOOL_BIN_DIR:-<空>}"
     fi
 }
 
 check_uv_tool() {
     local tool_name="$1"
-    local tool_list="$2"
-    local tool_path=""
+    local command_path=""
 
-    if [ -z "$UV_PATH" ] || [ -z "$tool_list" ]; then
-        add_result "uv tool $tool_name" 0 "The uv tool registry could not be read."
+    if [ "$UV_TOOL_LIST_OK" -ne 1 ]; then
+        report_fail "uv tool $tool_name" "无法读取 uv tool 注册表。"
         return
     fi
 
-    if ! tool_is_registered "$tool_list" "$tool_name"; then
-        add_result "uv tool $tool_name" 0 "Not registered in uv tool list."
+    if ! uv_tool_registered "$tool_name" "$UV_TOOL_LIST_OUTPUT"; then
+        report_fail "uv tool $tool_name" "未注册到 uv tool list。"
         return
     fi
 
-    tool_path="$(find_command "$tool_name")"
-    if [ -z "$tool_path" ]; then
-        add_result "uv tool $tool_name" 0 "Registered with uv, but the command is not resolvable from the persistent PATH."
+    command_path="$(command -v "$tool_name" 2>/dev/null || true)"
+    if [ -z "$command_path" ] || [ ! -f "$command_path" ] || [ ! -x "$command_path" ]; then
+        report_fail "uv tool $tool_name" "已注册，但命令无法从重建的 PATH 中解析或执行。"
         return
     fi
 
-    if [ -z "$UV_TOOL_BIN_DIRECTORY" ] || ! directories_match "$(dirname "$tool_path")" "$UV_TOOL_BIN_DIRECTORY"; then
-        add_result "uv tool $tool_name" 0 "Resolves to $tool_path, outside the uv tool bin directory ${UV_TOOL_BIN_DIRECTORY:-<unknown>}."
-        return
-    fi
-
-    add_result "uv tool $tool_name" 1 "$tool_path"
-}
-
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    usage
-    exit 0
-fi
-
-if [ "$#" -gt 0 ]; then
-    usage >&2
-    exit 2
-fi
-
-printf 'InstallClaw setup verification (Linux/macOS local installation only)\n'
-printf 'Remote configuration and remote setup scripts are intentionally not checked.\n'
-
-OS_TYPE="$(uname -s)"
-
-write_section "Platform"
-case "$OS_TYPE" in
-    Linux|Darwin)
-        add_result "Supported platform" 1 "$OS_TYPE detected."
-        ;;
-    *)
-        add_result "Supported platform" 0 "setup.sh targets Linux and macOS; detected $OS_TYPE."
-        ;;
-esac
-
-write_section "Privileges"
-if [ "$(id -u)" -eq 0 ]; then
-    add_result "Passwordless sudo" 1 "Running as root; sudo is not required."
-elif command -v sudo >/dev/null 2>&1 && sudo -n -k true >/dev/null 2>&1; then
-    add_result "Passwordless sudo" 1 "sudo -n -k true succeeded."
-else
-    add_result "Passwordless sudo" 0 "Passwordless sudo is not available for the current user."
-fi
-
-write_section "System dependencies"
-GIT_PATH="$(find_command git)"
-if [ -n "$GIT_PATH" ] && git_version="$("$GIT_PATH" --version 2>/dev/null)"; then
-    add_result "Git" 1 "$(first_line "$git_version") ($GIT_PATH)"
-else
-    add_result "Git" 0 "git is not available from the persistent PATH."
-fi
-
-if [ "$OS_TYPE" = "Darwin" ]; then
-    if command -v xcode-select >/dev/null 2>&1 && xcode_developer_dir="$(xcode-select -p 2>/dev/null)" && [ -n "$xcode_developer_dir" ]; then
-        add_result "Xcode Command Line Tools" 1 "$xcode_developer_dir"
-    else
-        add_result "Xcode Command Line Tools" 0 "xcode-select -p failed; run xcode-select --install."
-    fi
-elif [ "$OS_TYPE" = "Linux" ]; then
-    XCLIP_PATH="$(find_command xclip)"
-    WL_COPY_PATH="$(find_command wl-copy)"
-    if [ -n "$XCLIP_PATH" ] || [ -n "$WL_COPY_PATH" ]; then
-        add_result "Clipboard integration" 1 "${XCLIP_PATH:-$WL_COPY_PATH}"
-    else
-        add_result "Clipboard integration" 0 "Neither xclip nor wl-copy is available."
-    fi
-fi
-
-write_section "Shell PATH persistence"
-case "$(basename "${SHELL:-}")" in
-    bash)
-        EXPECTED_RC_FILES=("$HOME_DIR/.bashrc" "$HOME_DIR/.profile")
-        ;;
-    zsh)
-        EXPECTED_RC_FILES=("$HOME_DIR/.zshrc" "$HOME_DIR/.zprofile")
-        ;;
-    *)
-        EXPECTED_RC_FILES=("$HOME_DIR/.profile")
-        ;;
-esac
-
-PATH_PERSISTENCE_OK=1
-for rc_file in "${EXPECTED_RC_FILES[@]}"; do
-    if ! check_shell_path_file "$rc_file"; then
-        PATH_PERSISTENCE_OK=0
-    fi
-done
-
-write_section "uv"
-UV_PATH="$(find_command uv)"
-if [ -z "$UV_PATH" ]; then
-    add_result "uv command" 0 "uv was not found from the verifier PATH."
-else
-    if uv_version="$("$UV_PATH" --version 2>/dev/null)"; then
-        add_result "uv command" 1 "$(first_line "$uv_version") ($UV_PATH)"
-    else
-        add_result "uv command" 0 "uv exists at $UV_PATH, but --version failed."
-    fi
-
-    UV_DIRECTORY="$(dirname "$UV_PATH")"
-    if directory_is_persisted "$UV_DIRECTORY"; then
-        add_result "uv PATH persistence" 1 "$UV_DIRECTORY is available after a fresh shell starts."
-    else
-        add_result "uv PATH persistence" 0 "$UV_DIRECTORY is not covered by the persistent PATH."
-    fi
-fi
-
-write_section "Python"
-PYTHON_PATH="$(find_python || true)"
-if [ -n "$PYTHON_PATH" ]; then
-    python_version="$("$PYTHON_PATH" -c 'import sys; print(".".join(str(part) for part in sys.version_info[:3]))' 2>/dev/null || true)"
-    add_result "Python >= 3.10" 1 "Python ${python_version:-unknown} ($PYTHON_PATH)"
-else
-    add_result "Python >= 3.10" 0 "No python3 or python executable satisfying the setup minimum was found."
-fi
-
-if [ -n "$PYTHON_PATH" ] && "$PYTHON_PATH" -m pip --version >/dev/null 2>&1; then
-    pip_version="$("$PYTHON_PATH" -m pip --version 2>/dev/null | sed -n '1p')"
-    add_result "Python pip" 1 "$pip_version"
-else
-    add_result "Python pip" 0 "python -m pip is not available for ${PYTHON_PATH:-the selected Python}."
-fi
-
-write_section "Python packages"
-check_python_package requests 2.31.0
-check_python_package cryptography 42.0.0
-check_python_package urllib3 2.0.0
-
-write_section "uv tools"
-UV_TOOL_LIST=""
-if [ -z "$UV_PATH" ]; then
-    add_result "uv tool registry" 0 "uv is unavailable."
-else
-    UV_TOOL_LIST="$("$UV_PATH" tool list 2>&1)"
-    uv_tool_list_status=$?
-    if [ "$uv_tool_list_status" -eq 0 ]; then
-        add_result "uv tool registry" 1 "uv tool list completed successfully."
-    else
-        add_result "uv tool registry" 0 "uv tool list failed: $(first_line "$UV_TOOL_LIST")"
-        UV_TOOL_LIST=""
-    fi
-
-    if UV_TOOL_BIN_DIRECTORY="$("$UV_PATH" tool dir --bin 2>/dev/null)" && [ -n "$UV_TOOL_BIN_DIRECTORY" ]; then
-        UV_TOOL_BIN_DIRECTORY="$(first_line "$UV_TOOL_BIN_DIRECTORY")"
-        if [ -d "$UV_TOOL_BIN_DIRECTORY" ]; then
-            add_result "uv tool bin" 1 "$UV_TOOL_BIN_DIRECTORY"
-            if directory_is_persisted "$UV_TOOL_BIN_DIRECTORY"; then
-                add_result "uv tool bin PATH persistence" 1 "$UV_TOOL_BIN_DIRECTORY is available after a fresh shell starts."
-            else
-                add_result "uv tool bin PATH persistence" 0 "$UV_TOOL_BIN_DIRECTORY is not covered by the persistent PATH."
-            fi
+    if [ -n "$UV_TOOL_BIN_DIR" ] && [ -d "$UV_TOOL_BIN_DIR" ]; then
+        if command_belongs_to_directory "$command_path" "$UV_TOOL_BIN_DIR"; then
+            report_pass "uv tool $tool_name" "$command_path"
         else
-            add_result "uv tool bin" 0 "Directory does not exist: $UV_TOOL_BIN_DIRECTORY"
-            add_result "uv tool bin PATH persistence" 0 "The uv tool bin directory does not exist."
+            report_fail "uv tool $tool_name" \
+                "解析到 ${command_path}，不在 uv tool 可执行目录 $UV_TOOL_BIN_DIR 中。"
         fi
     else
-        UV_TOOL_BIN_DIRECTORY=""
-        add_result "uv tool bin" 0 "uv tool dir --bin failed."
-        add_result "uv tool bin PATH persistence" 0 "The uv tool bin directory could not be determined."
+        report_pass "uv tool $tool_name" "$command_path"
     fi
+}
+
+check_uv_tools() {
+    local required_tools=("agent-setting")
+    local tool_name=""
+
+    section "uv tools"
+
+    if [ "$VERIFY_PLATFORM" = "macos" ]; then
+        required_tools+=("bserexp-macos" "wkler" "cel")
+    fi
+
+    if [ -z "$UV_PATH" ]; then
+        report_fail "uv tool 注册表" "uv 不可用。"
+        UV_TOOL_LIST_OK=0
+    elif run_uv_tool_list; then
+        UV_TOOL_LIST_OK=1
+        report_pass "uv tool 注册表" "uv tool list 执行成功。"
+        check_uv_tool_bin
+    else
+        UV_TOOL_LIST_OK=0
+        report_fail "uv tool 注册表" "$(first_line "$UV_TOOL_LIST_OUTPUT")"
+    fi
+
+    for tool_name in "${required_tools[@]}"; do
+        check_uv_tool "$tool_name"
+    done
+}
+
+print_summary() {
+    section "验证摘要"
+    printf '通过: %s\n' "$PASS_COUNT"
+    printf '失败: %s\n' "$FAIL_COUNT"
+
+    if [ "$FAIL_COUNT" -gt 0 ]; then
+        printf '验证未通过\n'
+        return 1
+    fi
+
+    printf '验证通过\n'
+    return 0
+}
+
+main() {
+    parse_arguments "$@"
+    resolve_platform || exit $?
+
+    if [ -z "$VERIFY_HOME" ]; then
+        printf 'HOME 未设置，请使用 --home PATH 指定用户目录。\n' >&2
+        exit 2
+    fi
+
+    build_verify_path
+
+    if [ "$VERIFY_PLATFORM" = "macos" ]; then
+        DISPLAY_PLATFORM="macOS"
+    else
+        DISPLAY_PLATFORM="Linux"
+    fi
+
+    printf '============================================================\n'
+    printf '          InstallClaw setup.sh 本地安装验证\n'
+    printf '============================================================\n'
+    printf '平台: %s\n' "$DISPLAY_PLATFORM"
+    printf '用户目录: %s\n' "$VERIFY_HOME"
+    printf '远程配置脚本和远程 SETUP 脚本按设计不检查。\n'
+
+    check_home
+    check_shell_path_persistence
+    check_uv
+    check_python
+    check_python_packages
+    check_uv_tools
+
+    print_summary
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
 fi
-
-REQUIRED_UV_TOOLS=("agent-setting")
-if [ "$OS_TYPE" = "Darwin" ]; then
-    REQUIRED_UV_TOOLS+=("bserexp-macos" "wkler" "cel")
-fi
-
-for tool_name in "${REQUIRED_UV_TOOLS[@]}"; do
-    check_uv_tool "$tool_name" "$UV_TOOL_LIST"
-done
-
-printf '\n'
-if [ "$FAIL_COUNT" -eq 0 ]; then
-    printf '%s✅ Verification summary: %d passed, %d failed.%s\n' "$COLOR_GREEN" "$PASS_COUNT" "$FAIL_COUNT" "$COLOR_RESET"
-    exit 0
-fi
-
-printf '%s❌ Verification summary: %d passed, %d failed.%s\n' "$COLOR_RED" "$PASS_COUNT" "$FAIL_COUNT" "$COLOR_RESET"
-exit 1
